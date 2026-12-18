@@ -3,11 +3,10 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
-# This source code is licensed under the license found in
-# the LICENSE file in the root directory of this source tree.
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
 
-# This code is based on QuaRot
-# (https://github.com/spcl/QuaRot/tree/main/quarot).
+# This code is based on QuaRot(https://github.com/spcl/QuaRot/tree/main/quarot).
 # Licensed under Apache License 2.0.
 
 import copy
@@ -22,22 +21,21 @@ import tqdm
 
 from utils import quant_utils, utils
 
+# [MODIFIED 1]
+# QuantizeLinear inherits from torch.nn.Linear,
+# but find_qlayers() uses exact type matching.
+# Therefore, QuantizeLinear must be imported and specified explicitly.
+from train_utils.quant_linear import QuantizeLinear
+
 
 class GPTQ:
     def __init__(self, layer):
         self.layer = layer
         self.dev = self.layer.weight.device
-
         W = layer.weight.data.clone()
-
         self.rows = W.shape[0]
         self.columns = W.shape[1]
-
-        self.H = torch.zeros(
-            (self.columns, self.columns),
-            device=self.dev,
-        )
-
+        self.H = torch.zeros((self.columns, self.columns), device=self.dev)
         self.nsamples = 0
 
     def add_batch(self, inp, out):
@@ -55,7 +53,6 @@ class GPTQ:
         self.nsamples += tmp
 
         inp = math.sqrt(2 / self.nsamples) * inp.float()
-
         self.H += inp.matmul(inp.t())
 
     def fasterquant(
@@ -67,9 +64,14 @@ class GPTQ:
         static_groups=False,
         export_to_et=False,
     ):
-        W = self.layer.weight.data.clone().float()
-        Scale = self.layer.weight.data.clone().float()
-        W_int = self.layer.weight.data.clone().float()
+        W = self.layer.weight.data.clone()
+        W = W.float()
+
+        Scale = self.layer.weight.data.clone()
+        Scale = Scale.float()
+
+        W_int = self.layer.weight.data.clone()
+        W_int = W_int.float()
 
         tick = time.time()
 
@@ -88,33 +90,20 @@ class GPTQ:
 
             for i in range(0, self.columns, groupsize):
                 quantizer = copy.deepcopy(self.quantizer)
-
-                quantizer.find_params(
-                    W[:, i : (i + groupsize)]
-                )
-
+                quantizer.find_params(W[:, i : (i + groupsize)])
                 groups.append(quantizer)
 
         if actorder:
-            perm = torch.argsort(
-                torch.diag(H),
-                descending=True,
-            )
-
+            perm = torch.argsort(torch.diag(H), descending=True)
             W = W[:, perm]
             H = H[perm][:, perm]
-
             invperm = torch.argsort(perm)
 
         Losses = torch.zeros_like(W)
         Q = torch.zeros_like(W)
 
         damp = percdamp * torch.mean(torch.diag(H))
-
-        diag = torch.arange(
-            self.columns,
-            device=self.dev,
-        )
+        diag = torch.arange(self.columns, device=self.dev)
 
         H[diag, diag] += damp
 
@@ -131,7 +120,6 @@ class GPTQ:
             W1 = W[:, i1:i2].clone()
             Q1 = torch.zeros_like(W1)
             W_int1 = torch.zeros_like(W1)
-
             Scale1 = torch.zeros_like(W1).to(Scale.dtype)
             Err1 = torch.zeros_like(W1)
             Losses1 = torch.zeros_like(W1)
@@ -148,7 +136,6 @@ class GPTQ:
                             self.quantizer.find_params(
                                 W[:, (i1 + i) : (i1 + i + groupsize)]
                             )
-
                     else:
                         idx = i1 + i
 
@@ -182,9 +169,7 @@ class GPTQ:
             Scale[:, i1:i2] = Scale1
             Losses[:, i1:i2] = Losses1 / 2
 
-            W[:, i2:] -= Err1.matmul(
-                Hinv[i1:i2, i2:]
-            )
+            W[:, i2:] -= Err1.matmul(Hinv[i1:i2, i2:])
 
         torch.cuda.synchronize()
 
@@ -193,14 +178,9 @@ class GPTQ:
 
         if export_to_et:
             self.layer.register_buffer(
-                "int_weight",
-                W_int.reshape(self.layer.weight.shape),
+                "int_weight", W_int.reshape(self.layer.weight.shape)
             )
-
-            self.layer.register_buffer(
-                "scale",
-                Scale,
-            )
+            self.layer.register_buffer("scale", Scale)
 
         self.layer.weight.data = Q.reshape(
             self.layer.weight.shape
@@ -210,11 +190,9 @@ class GPTQ:
             logging.warning("NaN in weights")
 
             pprint.pprint(
-                (
-                    self.quantizer.bits,
-                    self.quantizer.scale,
-                    self.quantizer.zero_point,
-                )
+                self.quantizer.bits,
+                self.quantizer.scale,
+                self.quantizer.zero_point,
             )
 
             raise ValueError("NaN in weights")
@@ -228,20 +206,10 @@ class GPTQ:
         utils.cleanup_memory(verbos=False)
 
 
-class CatcherStopForward(Exception):
-    """Stop model forward after capturing the first decoder layer input."""
-    pass
-
-
 @torch.no_grad()
 def gptq_fwrd(model, dataloader, dev, args):
     """
-    GPTQ weight quantization.
-
-    Adapted for Qwen3:
-    - Capture all decoder-layer forward kwargs.
-    - Preserve position_embeddings for Qwen3 RoPE.
-    - Replay decoder layers with their original forward arguments.
+    From GPTQ repo.
     """
 
     logging.info("-----GPTQ Quantization-----")
@@ -253,26 +221,19 @@ def gptq_fwrd(model, dataloader, dev, args):
 
     model.model.embed_tokens = model.model.embed_tokens.to(dev)
     model.model.norm = model.model.norm.to(dev)
-
-    # Move the first decoder layer to GPU.
     layers[0] = layers[0].to(dev)
 
     dtype = next(iter(model.parameters())).dtype
 
     inps = torch.zeros(
-        (
-            args.nsamples,
-            2048,
-            model.config.hidden_size,
-        ),
+        (args.nsamples, 2048, model.config.hidden_size),
         dtype=dtype,
         device=dev,
     )
 
     cache = {
         "i": 0,
-        "layer_args": None,
-        "layer_kwargs": None,
+        "attention_mask": None,
     }
 
     class Catcher(nn.Module):
@@ -280,103 +241,38 @@ def gptq_fwrd(model, dataloader, dev, args):
             super().__init__()
             self.module = module
 
-        def forward(self, inp, *layer_args, **layer_kwargs):
-
-            if cache["i"] >= args.nsamples:
-                raise CatcherStopForward()
-
-            # GPTQ calibration currently assumes batch size = 1.
-            if inp.shape[0] != 1:
-                raise ValueError(
-                    "GPTQ Catcher expects batch size 1, "
-                    "but received {}".format(inp.shape[0])
-                )
-
-            if inp.shape[1] != 2048:
-                raise ValueError(
-                    "Expected sequence length 2048, "
-                    "but received {}".format(inp.shape[1])
-                )
-
-            # Capture hidden states.
-            inps[cache["i"]].copy_(inp[0])
-
-            # Capture positional and attention arguments.
-            if cache["layer_kwargs"] is None:
-                cache["layer_args"] = layer_args
-                cache["layer_kwargs"] = dict(layer_kwargs)
-
+        def forward(self, inp, **kwargs):
+            inps[cache["i"]] = inp
             cache["i"] += 1
 
-            # Stop forward after first decoder layer.
-            raise CatcherStopForward()
+            cache["attention_mask"] = kwargs["attention_mask"]
+            cache["position_ids"] = kwargs["position_ids"]
 
-    # Replace the first decoder layer temporarily.
-    original_layer0 = layers[0]
-    layers[0] = Catcher(original_layer0)
+            raise ValueError
 
-    try:
-        for batch in dataloader:
-            try:
-                model(batch[0].to(dev))
-            except CatcherStopForward:
-                pass
+    layers[0] = Catcher(layers[0])
 
-            if cache["i"] >= args.nsamples:
-                break
+    for batch in dataloader:
+        try:
+            model(batch[0].to(dev))
+        except ValueError:
+            pass
 
-    finally:
-        # Always restore the original decoder layer.
-        layers[0] = original_layer0
+    layers[0] = layers[0].module
 
-    if cache["i"] != args.nsamples:
-        raise RuntimeError(
-            "GPTQ calibration sample mismatch: "
-            "expected {}, captured {}".format(
-                args.nsamples,
-                cache["i"],
-            )
-        )
-
-    # Qwen3-specific important check.
-    if (
-        model.config.model_type == "qwen3"
-        and "position_embeddings" not in cache["layer_kwargs"]
-    ):
-        raise RuntimeError(
-            "Qwen3 GPTQ calibration did not capture "
-            "position_embeddings. Check modeling_qwen3_quant.py "
-            "and Qwen3 DecoderLayer.forward()."
-        )
-
-    logging.info(
-        "Captured %d calibration samples.",
-        cache["i"],
-    )
-
-    logging.info(
-        "Captured decoder layer arguments: %s",
-        list(cache["layer_kwargs"].keys()),
-    )
-
-    # Move the first layer and embedding-related modules to CPU.
     layers[0] = layers[0].cpu()
-
     model.model.embed_tokens = model.model.embed_tokens.cpu()
     model.model.norm = model.model.norm.cpu()
 
     torch.cuda.empty_cache()
 
-    # Allocate output buffer.
     outs = torch.zeros_like(inps)
 
-    # Save decoder layer forward arguments.
-    layer_args = cache["layer_args"]
-    layer_kwargs = cache["layer_kwargs"]
+    attention_mask = cache["attention_mask"]
+    position_ids = cache["position_ids"]
 
     quantizers = {}
 
-    # Sequential GPTQ groups.
     sequential = [
         [
             "self_attn.k_proj.module",
@@ -395,60 +291,54 @@ def gptq_fwrd(model, dataloader, dev, args):
         ],
     ]
 
-    # ---------------------------------------------------------
-    # GPTQ layer-by-layer quantization
-    # ---------------------------------------------------------
     for i in range(len(layers)):
-
-        print(
-            "\nLayer {}:".format(i),
-            flush=True,
-            end=" ",
-        )
+        print(f"\nLayer {i}:", flush=True, end=" ")
 
         layer = layers[i].to(dev)
 
+        # [MODIFIED 2]
+        # Include QuantizeLinear because find_qlayers()
+        # uses exact type matching rather than isinstance().
         full = quant_utils.find_qlayers(
             layer,
-            layers=[torch.nn.Linear],
+            layers=[
+                torch.nn.Linear,
+                QuantizeLinear,
+            ],
         )
 
+        # Check whether all expected Qwen3 projection layers are found.
+        expected_names = [
+            "self_attn.k_proj.module",
+            "self_attn.v_proj.module",
+            "self_attn.q_proj.module",
+            "self_attn.o_proj.module",
+            "mlp.up_proj.module",
+            "mlp.gate_proj.module",
+            "mlp.down_proj.module",
+        ]
+
+        missing_names = [
+            name for name in expected_names if name not in full
+        ]
+
+        if missing_names:
+            raise RuntimeError(
+                f"Layer {i}: GPTQ target layers are missing: "
+                f"{missing_names}. "
+                f"Found layers: {list(full.keys())}"
+            )
+
         for names in sequential:
-
-            # Check that expected Qwen3 layers exist.
-            missing = [
-                name for name in names
-                if name not in full
-            ]
-
-            if missing:
-                raise RuntimeError(
-                    "GPTQ could not find expected Linear layers "
-                    "in decoder layer {}: {}. "
-                    "Available layers: {}".format(
-                        i,
-                        missing,
-                        list(full.keys()),
-                    )
-                )
-
-            subset = {
-                name: full[name]
-                for name in names
-            }
+            subset = {n: full[n] for n in names}
 
             gptq = {}
 
             for name in subset:
-
-                print(
-                    name,
-                    end="  ",
-                    flush=True,
-                )
+                print(f"{name}", end="  ", flush=True)
 
                 layer_weight_bits = args.w_bits
-                layer_weight_sym = not args.w_asym
+                layer_weight_sym = not (args.w_asym)
 
                 if "lm_head" in name:
                     layer_weight_bits = 16
@@ -486,25 +376,17 @@ def gptq_fwrd(model, dataloader, dev, args):
                     )
                 )
 
-            try:
-                # Replay the current decoder layer.
-                for j in range(args.nsamples):
+            for j in range(args.nsamples):
+                outs[j] = layer(
+                    inps[j].unsqueeze(0),
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                )[0]
 
-                    outputs = layer(
-                        inps[j].unsqueeze(0),
-                        *layer_args,
-                        **layer_kwargs,
-                    )
+            for h in handles:
+                h.remove()
 
-                    outs[j] = outputs[0].squeeze(0)
-
-            finally:
-                for handle in handles:
-                    handle.remove()
-
-            # Apply GPTQ quantization.
             for name in subset:
-
                 layer_w_groupsize = args.w_groupsize
 
                 gptq[name].fasterquant(
@@ -516,21 +398,17 @@ def gptq_fwrd(model, dataloader, dev, args):
                 )
 
                 quantizers[
-                    "model.layers.{}.{}".format(i, name)
+                    "model.layers.%d.%s" % (i, name)
                 ] = gptq[name].quantizer
 
                 gptq[name].free()
 
-        # Recompute outputs using quantized weights.
         for j in range(args.nsamples):
-
-            outputs = layer(
+            outs[j] = layer(
                 inps[j].unsqueeze(0),
-                *layer_args,
-                **layer_kwargs,
-            )
-
-            outs[j] = outputs[0].squeeze(0)
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+            )[0]
 
         layers[i] = layer.cpu()
 
@@ -539,7 +417,6 @@ def gptq_fwrd(model, dataloader, dev, args):
 
         torch.cuda.empty_cache()
 
-        # Swap input/output buffers.
         inps, outs = outs, inps
 
     model.config.use_cache = use_cache
@@ -554,8 +431,10 @@ def gptq_fwrd(model, dataloader, dev, args):
 @torch.no_grad()
 def rtn_fwrd(model, dev, args, custom_layers=None):
     """
-    RTN weight quantization.
+    From GPTQ repo.
     """
+
+    # assert args.w_groupsize == -1, "Groupsize not supported in RTN!"
 
     if custom_layers:
         layers = custom_layers
@@ -570,7 +449,6 @@ def rtn_fwrd(model, dev, args, custom_layers=None):
         range(len(layers)),
         desc="(RtN Quant.) Layers",
     ):
-
         layer = layers[i].to(dev)
 
         subset = quant_utils.find_qlayers(
@@ -578,11 +456,11 @@ def rtn_fwrd(model, dev, args, custom_layers=None):
             layers=[
                 torch.nn.Linear,
                 torch.nn.Embedding,
+                QuantizeLinear,
             ],
         )
 
         for name in subset:
-
             layer_weight_bits = args.w_bits
             w_groupsize = args.w_groupsize
 
@@ -602,7 +480,7 @@ def rtn_fwrd(model, dev, args, custom_layers=None):
             quantizer.configure(
                 layer_weight_bits,
                 perchannel=True,
-                sym=not args.w_asym,
+                sym=not (args.w_asym),
                 mse=args.w_clip,
                 weight_groupsize=w_groupsize,
             )
@@ -618,18 +496,11 @@ def rtn_fwrd(model, dev, args, custom_layers=None):
             )
 
             if args.export_to_et:
-                subset[name].register_buffer(
-                    "int_weight",
-                    int_weight,
-                )
-
-                subset[name].register_buffer(
-                    "scale",
-                    scale,
-                )
+                subset[name].register_buffer("int_weight", int_weight)
+                subset[name].register_buffer("scale", scale)
 
             quantizers[
-                "model.layers.{}.{}".format(i, name)
+                "model.layers.%d.%s" % (i, name)
             ] = quantizer.cpu()
 
         layers[i] = layer.cpu()
