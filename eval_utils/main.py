@@ -143,7 +143,7 @@ def ptq_model(args, model, model_args=None):
 
             print(
                 "[NoHad] Online R4 Hadamard is disabled.",
-                flush=True=True if False else True,
+                flush=True,
             )
 
         # -----------------------------------------------------
