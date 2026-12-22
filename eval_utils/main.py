@@ -278,12 +278,37 @@ def ptq_model(args, model, model_args=None):
                 "k_clip_ratio": args.k_clip_ratio,
             }
 
-            for layer in layers:
+            # -------------------------------------------------
+            # R3 control
+            #
+            # NoHad:
+            #   Disable Q/K Hadamard rotation.
+            #   Keep K-cache quantization.
+            #
+            # Had:
+            #   Enable Q/K Hadamard rotation.
+            # -------------------------------------------------
+            use_r3 = not getattr(args, "nohad", False)
+
+            print(
+                f"[KV Cache] R3 Hadamard: "
+                f"{'enabled' if use_r3 else 'disabled'}",
+                flush=True,
+            )
+
+            for idx, layer in enumerate(layers):
+
                 rotation_utils.add_qk_rotation_wrapper_after_function_call_in_forward(
                     layer.self_attn,
                     rope_function_name,
                     config=model.config,
+                    use_r3=use_r3,
                     **k_quant_config,
                 )
+
+            print(
+                f"[KV Cache] Installed QK wrappers: {len(layers)}",
+                flush=True,
+            )
 
     return model
