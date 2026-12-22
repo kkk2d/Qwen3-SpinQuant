@@ -41,18 +41,69 @@ def ptq_model(args, model, model_args=None):
 
         quant_utils.add_actquant(model)
 
-        qlayers = quant_utils.find_qlayers(model)
+        # -----------------------------------------------------
+        # R4 Online Hadamard
+        #
+        # SpinQuant-Had:
+        #   Enable online Hadamard on down_proj.
+        #
+        # SpinQuant-NoHad:
+        #   Disable online Hadamard completely.
+        # -----------------------------------------------------
+        if not getattr(args, "nohad", False):
 
-        for name in qlayers:
+            qlayers = quant_utils.find_qlayers(
+                model,
+                layers=[quant_utils.ActQuantWrapper],
+            )
+
+            for name, layer in qlayers.items():
+                if "down_proj" in name:
+                    had_K, K = hadamard_utils.get_hadK(
+                        model.config.intermediate_size
+                    )
+
+                    layer.online_full_had = True
+                    layer.had_K = had_K
+                    layer.K = K
+                    layer.fp32_had = args.fp32_had
+
+            print(
+                "[Had] Online R4 Hadamard is enabled.",
+                flush=True,
+            )
+
+        else:
+            print(
+                "[NoHad] Online R4 Hadamard is disabled.",
+                flush=True,
+            )
+
+        # -----------------------------------------------------
+        # Verify online_full_had status
+        # -----------------------------------------------------
+        qlayers = quant_utils.find_qlayers(
+            model,
+            layers=[quant_utils.ActQuantWrapper],
+        )
+
+        down_proj_count = 0
+
+        for name, layer in qlayers.items():
             if "down_proj" in name:
-                had_K, K = hadamard_utils.get_hadK(
-                    model.config.intermediate_size
+                down_proj_count += 1
+
+                print(
+                    f"[Check] {name}: "
+                    f"online_full_had="
+                    f"{getattr(layer, 'online_full_had', 'NOT_FOUND')}",
+                    flush=True,
                 )
 
-                qlayers[name].online_full_had = True
-                qlayers[name].had_K = had_K
-                qlayers[name].K = K
-                qlayers[name].fp32_had = args.fp32_had
+        print(
+            f"[Check] Total down_proj wrappers: {down_proj_count}",
+            flush=True,
+        )
 
     else:
         # No rotation: add activation wrappers only.
@@ -160,7 +211,7 @@ def ptq_model(args, model, model_args=None):
                 args.a_groupsize,
             )
 
-        for name in qlayers:
+        for name, layer in qlayers.items():
             layer_input_bits = args.a_bits
             layer_groupsize = args.a_groupsize
             layer_a_sym = not args.a_asym
@@ -169,7 +220,6 @@ def ptq_model(args, model, model_args=None):
             num_heads = model.config.num_attention_heads
             model_dim = model.config.hidden_size
 
-            # Important:
             # Qwen3 has an independent config.head_dim.
             head_dim = getattr(
                 model.config,
@@ -180,7 +230,7 @@ def ptq_model(args, model, model_args=None):
             if "v_proj" in name and args.v_bits < 16:
                 v_groupsize = head_dim
 
-                qlayers[name].out_quantizer.configure(
+                layer.out_quantizer.configure(
                     bits=args.v_bits,
                     groupsize=v_groupsize,
                     sym=not args.v_asym,
@@ -199,7 +249,7 @@ def ptq_model(args, model, model_args=None):
 
                 layer_groupsize = down_proj_groupsize
 
-            qlayers[name].quantizer.configure(
+            layer.quantizer.configure(
                 bits=layer_input_bits,
                 groupsize=layer_groupsize,
                 sym=layer_a_sym,
