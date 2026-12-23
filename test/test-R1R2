@@ -1,0 +1,39 @@
+python - <<'PY'
+import inspect
+from train_utils.modeling_qwen3_quant import (
+    Qwen3Model,
+    Qwen3Attention,
+    Qwen3ForCausalLM,
+)
+
+checks = [
+    ("Qwen3Model.forward", Qwen3Model.forward),
+    ("Qwen3Attention.forward", Qwen3Attention.forward),
+    ("Qwen3ForCausalLM.forward", Qwen3ForCausalLM.forward),
+]
+
+for name, func in checks:
+    source = inspect.getsource(func)
+
+    print("\n" + "=" * 60)
+    print(name)
+
+    for key in ["R1", "R2", "get_rotation_value"]:
+        count = source.count(key)
+        print(f"{key}: {count} occurrence(s)")
+
+    lines = [
+        (i, line.strip())
+        for i, line in enumerate(source.splitlines(), 1)
+        if "R1" in line or "R2" in line
+    ]
+
+    if lines:
+        for i, line in lines:
+            print(f"  line {i}: {line}")
+    else:
+        print("  No direct R1/R2 reference.")
+
+print("\n" + "=" * 60)
+print("[CHECK COMPLETED]")
+PY
