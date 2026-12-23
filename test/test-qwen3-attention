@@ -1,0 +1,49 @@
+python - <<'PY'
+import torch
+import transformers
+
+from train_utils.modeling_qwen3_quant import Qwen3ForCausalLM
+from utils.monkeypatch import (
+    _get_original_method,
+    _resolve_function,
+)
+
+model_path = "/home/xa00428/model/Qwen3-0.6B/Qwen3-0.6B"
+
+model = Qwen3ForCausalLM.from_pretrained(
+    model_path,
+    torch_dtype=torch.bfloat16,
+)
+
+attn = model.model.layers[0].self_attn
+
+original_method = _get_original_method(
+    attn,
+    "forward",
+)
+
+print("========== Qwen3 RoPE Detection ==========")
+
+print("Attention class:", attn.__class__.__name__)
+
+print("Forward module:", original_method.__module__)
+
+print("Forward function:", original_method.__qualname__)
+
+try:
+    target = _resolve_function(
+        original_method,
+        dict(original_method.__globals__),
+        "apply_rotary_pos_emb",
+    )
+
+    print("[PASS] apply_rotary_pos_emb found")
+    print("Function:", target)
+    print("Function module:", target.__module__)
+
+except Exception as e:
+    print("[FAIL] Cannot resolve apply_rotary_pos_emb")
+    print(type(e).__name__, str(e))
+
+print("==========================================")
+PY
