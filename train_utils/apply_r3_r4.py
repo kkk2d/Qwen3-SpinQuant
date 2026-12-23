@@ -1,6 +1,5 @@
-
 # coding=utf-8
-# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) Meta Platforms, Inc. and its affiliates.
 # All rights reserved.
 #
 # This source code is licensed under the license found in the
@@ -28,11 +27,9 @@ from utils.utils import HadamardTransform
 # ============================================================
 
 def R4_rotate_down_proj_weights(layer):
-    """
-    Apply R4 rotation to the MLP down_proj weights.
 
-    Qwen3 structure:
-        model.layers[i].mlp.down_proj
+    """
+    Apply R4 rotation to Qwen3 MLP down_proj weights.
     """
 
     if not hasattr(layer, "mlp"):
@@ -47,6 +44,12 @@ def R4_rotate_down_proj_weights(layer):
 
     W = layer.mlp.down_proj
 
+    if not isinstance(W, torch.nn.Linear):
+        raise TypeError(
+            "Expected down_proj to be torch.nn.Linear, "
+            "got {}".format(type(W))
+        )
+
     apply_exact_had_to_linear(
         W,
         had_dim=-1,
@@ -60,6 +63,7 @@ def R4_rotate_down_proj_weights(layer):
 
 @torch.inference_mode()
 def rotate_model(model, args):
+
     """
     Apply R4 rotation to Qwen3.
 
@@ -90,10 +94,10 @@ def rotate_model(model, args):
 
     layers = model.model.layers
 
-    print(
-        "[SpinQuant-Had] Applying R4 rotation "
-        "to Qwen3 MLP down_proj weights."
-    )
+    print("\n========== R4 Rotation Verification ==========")
+
+    print("[R4] Mode: enabled")
+    print("[R4] Number of decoder layers:", len(layers))
 
     for layer_idx, layer in enumerate(
         tqdm.tqdm(
@@ -105,10 +109,20 @@ def rotate_model(model, args):
 
         R4_rotate_down_proj_weights(layer)
 
+        if layer_idx == 0:
+
+            print(
+                "[R4 Debug] First layer down_proj weight shape:",
+                tuple(layer.mlp.down_proj.weight.shape),
+            )
+
     print(
-        "[SpinQuant-Had] R4 rotation completed "
-        "for {} layers.".format(len(layers))
+        "[R4] Successfully processed {} layers.".format(
+            len(layers)
+        )
     )
+
+    print("==============================================\n")
 
 
 # ============================================================
@@ -145,7 +159,6 @@ class QKRotationWrapper(torch.nn.Module):
 
         self.hidden_size = config.hidden_size
 
-        # Qwen3 explicitly defines head_dim.
         self.head_dim = getattr(
             config,
             "head_dim",
@@ -176,7 +189,7 @@ class QKRotationWrapper(torch.nn.Module):
             )
 
         # ----------------------------------------------------
-        # Original rotary embedding function
+        # Original RoPE function
         # ----------------------------------------------------
 
         self.func = func
@@ -235,13 +248,19 @@ class QKRotationWrapper(torch.nn.Module):
             )
 
         # ----------------------------------------------------
-        # Print configuration
+        # Debug information
         # ----------------------------------------------------
 
+        self._debug_printed = False
+
         print(
-            "[QKRotationWrapper] "
-            "R3={}, head_dim={}, num_attention_heads={}, "
-            "num_key_value_heads={}, k_bits={}, k_groupsize={}".format(
+            "[QKRotationWrapper Init] "
+            "apply_r3={}, "
+            "head_dim={}, "
+            "num_attention_heads={}, "
+            "num_key_value_heads={}, "
+            "k_bits={}, "
+            "k_groupsize={}".format(
                 self.apply_r3,
                 self.head_dim,
                 self.num_attention_heads,
@@ -257,10 +276,73 @@ class QKRotationWrapper(torch.nn.Module):
 
     def forward(self, *args, **kwargs):
 
-        # Apply original RoPE function.
+        # ----------------------------------------------------
+        # Original RoPE function
+        # ----------------------------------------------------
+
         q, k = self.func(*args, **kwargs)
 
         dtype = q.dtype
+
+        # ----------------------------------------------------
+        # Verify Qwen3 Q/K shapes
+        # ----------------------------------------------------
+
+        if q.ndim != 4 or k.ndim != 4:
+
+            raise ValueError(
+                "Expected Q/K tensors to have 4 dimensions. "
+                "Q shape: {}, K shape: {}".format(
+                    tuple(q.shape),
+                    tuple(k.shape),
+                )
+            )
+
+        bsz, num_q_heads, q_seq_len, q_head_dim = q.shape
+
+        k_bsz, num_kv_heads, k_seq_len, k_head_dim = k.shape
+
+        if bsz != k_bsz:
+
+            raise ValueError(
+                "Q/K batch size mismatch."
+            )
+
+        if q_head_dim != self.head_dim:
+
+            raise ValueError(
+                "Unexpected Q head_dim: expected {}, got {}.".format(
+                    self.head_dim,
+                    q_head_dim,
+                )
+            )
+
+        if k_head_dim != self.head_dim:
+
+            raise ValueError(
+                "Unexpected K head_dim: expected {}, got {}.".format(
+                    self.head_dim,
+                    k_head_dim,
+                )
+            )
+
+        if num_q_heads != self.num_attention_heads:
+
+            raise ValueError(
+                "Unexpected Q head count: expected {}, got {}.".format(
+                    self.num_attention_heads,
+                    num_q_heads,
+                )
+            )
+
+        if num_kv_heads != self.num_key_value_heads:
+
+            raise ValueError(
+                "Unexpected K head count: expected {}, got {}.".format(
+                    self.num_key_value_heads,
+                    num_kv_heads,
+                )
+            )
 
         # ----------------------------------------------------
         # R3: Hadamard rotation
@@ -279,46 +361,43 @@ class QKRotationWrapper(torch.nn.Module):
             ).to(dtype)
 
         # ----------------------------------------------------
-        # Check Qwen3 Q/K tensor dimensions
-        #
-        # Q:
-        # [batch_size, num_attention_heads, seq_len, head_dim]
-        #
-        # K:
-        # [batch_size, num_key_value_heads, seq_len, head_dim]
-        #
-        # Note:
-        # Qwen3 uses GQA, so Q and K may have different
-        # numbers of attention heads.
+        # First forward debug output
         # ----------------------------------------------------
 
-        if k.ndim != 4:
+        if not self._debug_printed:
 
-            raise ValueError(
-                "Expected K tensor to have 4 dimensions, "
-                "got shape {}".format(tuple(k.shape))
+            print("\n========== R3 Forward Verification ==========")
+
+            print("[R3 Debug] QKRotationWrapper.forward() executed")
+
+            print(
+                "[R3 Debug] Q shape:",
+                tuple(q.shape),
             )
 
-        bsz, num_kv_heads, seq_len, head_dim = k.shape
-
-        if head_dim != self.head_dim:
-
-            raise ValueError(
-                "Unexpected K head_dim: expected {}, got {}.".format(
-                    self.head_dim,
-                    head_dim,
-                )
+            print(
+                "[R3 Debug] K shape:",
+                tuple(k.shape),
             )
 
-        if num_kv_heads != self.num_key_value_heads:
-
-            raise ValueError(
-                "Unexpected number of K heads: "
-                "expected {}, got {}.".format(
-                    self.num_key_value_heads,
-                    num_kv_heads,
-                )
+            print(
+                "[R3 Debug] apply_r3:",
+                self.apply_r3,
             )
+
+            print(
+                "[R3 Debug] K quantization bits:",
+                self.k_bits,
+            )
+
+            print(
+                "[R3 Debug] K groupsize:",
+                self.k_groupsize,
+            )
+
+            print("=============================================\n")
+
+            self._debug_printed = True
 
         # ----------------------------------------------------
         # K-cache quantization
@@ -330,9 +409,8 @@ class QKRotationWrapper(torch.nn.Module):
 
                 # Token-wise quantization.
                 #
-                # Each token contains all KV heads.
-                #
-                # Shape:
+                # [bsz, num_kv_heads, seq_len, head_dim]
+                # ->
                 # [bsz * seq_len, num_kv_heads * head_dim]
 
                 token_wise_k = (
@@ -351,7 +429,7 @@ class QKRotationWrapper(torch.nn.Module):
                     self.k_quantizer(token_wise_k)
                     .reshape(
                         bsz,
-                        seq_len,
+                        k_seq_len,
                         num_kv_heads,
                         head_dim,
                     )
@@ -363,9 +441,8 @@ class QKRotationWrapper(torch.nn.Module):
 
                 # Head-wise quantization.
                 #
-                # Each KV head is quantized independently.
-                #
-                # Shape:
+                # [bsz, num_kv_heads, seq_len, head_dim]
+                # ->
                 # [bsz * num_kv_heads * seq_len, head_dim]
 
                 per_head_k = k.reshape(
@@ -382,7 +459,7 @@ class QKRotationWrapper(torch.nn.Module):
                     .reshape(
                         bsz,
                         num_kv_heads,
-                        seq_len,
+                        k_seq_len,
                         head_dim,
                     )
                     .to(q)
@@ -403,14 +480,15 @@ def add_qk_rotation_wrapper_after_function_call_in_forward(
     *args,
     **kwargs,
 ):
+
     """
     Add QKRotationWrapper after a function call in attention.forward.
 
-    For Qwen3:
+    Qwen3:
         function_name = "apply_rotary_pos_emb"
 
     The wrapper:
-        1. Applies R3 Hadamard rotation to Q and K when enabled.
+        1. Applies R3 Hadamard rotation to Q/K when enabled.
         2. Quantizes K cache when k_bits < 16.
         3. Returns rotated/quantized Q and K.
     """
@@ -431,6 +509,28 @@ def add_qk_rotation_wrapper_after_function_call_in_forward(
             )
         )
 
+    apply_r3 = kwargs.get(
+        "apply_r3",
+        True,
+    )
+
+    print("\n========== R3 Wrapper Installation ==========")
+
+    print(
+        "[R3 Debug] Attention module:",
+        module.__class__.__name__,
+    )
+
+    print(
+        "[R3 Debug] Target function:",
+        function_name,
+    )
+
+    print(
+        "[R3 Debug] apply_r3:",
+        apply_r3,
+    )
+
     wrapper = monkeypatch.add_wrapper_after_function_call_in_method(
         module,
         "forward",
@@ -447,5 +547,12 @@ def add_qk_rotation_wrapper_after_function_call_in_forward(
         attr_name,
         wrapper,
     )
+
+    print(
+        "[R3 Debug] Wrapper installed successfully:",
+        attr_name,
+    )
+
+    print("=============================================\n")
 
     return wrapper
