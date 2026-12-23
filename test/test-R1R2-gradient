@@ -1,0 +1,27 @@
+python - <<'PY'
+import torch
+from train_utils.modeling_qwen3_quant import (
+    Qwen3Model,
+    Qwen3Attention,
+)
+
+for cls in [Qwen3Model, Qwen3Attention]:
+    print("\n", cls.__name__)
+
+    for name, method in cls.__dict__.items():
+        if callable(method) and name == "forward":
+            import inspect
+            source = inspect.getsource(method)
+
+            for i, line in enumerate(source.splitlines(), 1):
+                if any(x in line for x in [
+                    "_get_r1",
+                    "_get_r2",
+                    "R1=",
+                    "R2=",
+                    "@ R1",
+                    "@ R2",
+                    "matmul",
+                ]):
+                    print(f"{i:3}: {line.strip()}")
+PY
