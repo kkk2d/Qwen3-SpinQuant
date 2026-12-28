@@ -1,40 +1,76 @@
 
 # coding=utf-8
+
 import os
 import glob
 import csv
 import argparse
-from types import SimpleNamespace
 
 import torch
 import pandas as pd
+
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
-from utils.fuse_norm_utils import fuse_layer_norms
-from eval_utils.rotation_utils import rotate_model
+
+# ============================================================
+# 1. Model paths
+# ============================================================
+
+MODEL_PATH_A = (
+    "/home/xa00428/model/Qwen3-0.6B/Qwen3-0.6B"
+)
+
+# Change this path to compare another modified model.
+MODEL_PATH_B = (
+    "/home/xa00428/model/Qwen3-0.6B/Qwen3-0.6B"
+)
 
 
-MODEL_PATH = "/home/xa00428/model/Qwen3-0.6B/Qwen3-0.6B"
-DATASET_DIR = "/home/xa00428/datasets/wikitext-2-raw-v1"
+# ============================================================
+# 2. Dataset configuration
+# ============================================================
 
-LAYER_INDEX = 3
+DATASET_DIR = (
+    "/home/xa00428/datasets/wikitext-2-raw-v1"
+)
+
 SEQ_LEN = 2048
 
 
-def get_stats(x):
-    """Calculate activation statistics."""
+# ============================================================
+# 3. Activation configuration
+# ============================================================
+
+LAYER_INDEX = 3
+
+OUTPUT_DIR = "./outputs/activation_distribution"
+
+
+# ============================================================
+# 4. Calculate activation statistics
+# ============================================================
+
+def get_activation_stats(x):
 
     x = x.detach().float()
 
-    flat_min_idx = torch.argmin(x)
-    flat_max_idx = torch.argmax(x)
-    flat_abs_idx = torch.argmax(torch.abs(x))
+    min_idx = torch.unravel_index(
+        torch.argmin(x),
+        x.shape
+    )
 
-    min_idx = torch.unravel_index(flat_min_idx, x.shape)
-    max_idx = torch.unravel_index(flat_max_idx, x.shape)
-    abs_idx = torch.unravel_index(flat_abs_idx, x.shape)
+    max_idx = torch.unravel_index(
+        torch.argmax(x),
+        x.shape
+    )
+
+    max_abs_idx = torch.unravel_index(
+        torch.argmax(torch.abs(x)),
+        x.shape
+    )
 
     return {
+
         "Min": x.min().item(),
         "Min_Batch": min_idx[0].item(),
         "Min_Token": min_idx[1].item(),
@@ -46,15 +82,20 @@ def get_stats(x):
         "Max_Hidden": max_idx[2].item(),
 
         "MaxAbs": x.abs().max().item(),
-        "MaxAbs_Batch": abs_idx[0].item(),
-        "MaxAbs_Token": abs_idx[1].item(),
-        "MaxAbs_Hidden": abs_idx[2].item(),
+        "MaxAbs_Batch": max_abs_idx[0].item(),
+        "MaxAbs_Token": max_abs_idx[1].item(),
+        "MaxAbs_Hidden": max_abs_idx[2].item(),
 
         "Token0_Hidden35": x[0, 0, 35].item(),
+
     }
 
 
-def register_hooks(model, model_name, results):
+# ============================================================
+# 5. Register Layer 3 hooks
+# ============================================================
+
+def register_layer3_hooks(model, model_name, results):
 
     layer = model.model.layers[LAYER_INDEX]
 
@@ -64,13 +105,16 @@ def register_hooks(model, model_name, results):
 
             x = inputs[0]
 
-            stats = get_stats(x)
+            stats = get_activation_stats(x)
 
             results.append({
+
                 "Model": model_name,
                 "Layer": LAYER_INDEX,
                 "Norm": norm_name,
+
                 **stats
+
             })
 
         return hook
@@ -92,218 +136,273 @@ def register_hooks(model, model_name, results):
     return handles
 
 
-def load_wikitext_input(tokenizer, dataset_dir):
+# ============================================================
+# 6. Load WikiText-2 input
+# ============================================================
+
+def load_wikitext_input(tokenizer):
 
     parquet_files = glob.glob(
-        os.path.join(dataset_dir, "**", "*.parquet"),
+        os.path.join(
+            DATASET_DIR,
+            "**",
+            "*.parquet"
+        ),
         recursive=True
     )
 
     if not parquet_files:
+
         raise FileNotFoundError(
-            f"No parquet files found in {dataset_dir}"
+            f"No parquet files found in {DATASET_DIR}"
         )
 
-    # Prefer the test split, if available.
     test_files = [
+
         f for f in parquet_files
+
         if "test" in os.path.basename(f).lower()
+
     ]
 
     if test_files:
         parquet_files = test_files
 
-    print("\nDataset files:")
-    for f in parquet_files:
-        print(f)
+    frames = [
 
-    frames = [pd.read_parquet(f) for f in parquet_files]
-    df = pd.concat(frames, ignore_index=True)
+        pd.read_parquet(f)
+
+        for f in parquet_files
+
+    ]
+
+    df = pd.concat(
+        frames,
+        ignore_index=True
+    )
 
     if "text" not in df.columns:
+
         raise ValueError(
-            f"'text' column not found. Columns: {df.columns.tolist()}"
+            f"Dataset has no text column: {df.columns.tolist()}"
         )
 
     texts = df["text"].fillna("").astype(str).tolist()
+
     full_text = "\n\n".join(texts)
 
-    # Tokenize without adding BOS/EOS automatically.
     encoded = tokenizer(
+
         full_text,
+
         return_tensors="pt",
+
         add_special_tokens=False
+
     )
 
     input_ids = encoded["input_ids"][:, :SEQ_LEN]
 
     if input_ids.shape[1] < SEQ_LEN:
+
         raise ValueError(
-            f"Not enough tokens: {input_ids.shape[1]}"
+            "Not enough tokens in WikiText-2."
         )
 
     print("\n========== Input Verification ==========")
+
     print("Input shape:", tuple(input_ids.shape))
-    print("Token 0 ID:", input_ids[0, 0].item())
+
+    token0_id = input_ids[0, 0].item()
+
+    print("Token 0 ID:", token0_id)
+
     print(
         "Token 0 decoded:",
-        repr(tokenizer.decode([input_ids[0, 0].item()]))
+        repr(tokenizer.decode([token0_id]))
     )
 
-    if input_ids[0, 0].item() != 271:
+    if token0_id != 271:
+
         print(
             "[WARNING] Token 0 is not ID 271. "
-            "This input may differ from your previous diagnosis."
+            "This differs from the previous diagnosis input."
         )
 
     return input_ids.cuda()
 
 
-def load_model(model_name):
+# ============================================================
+# 7. Load model directly from path
+# ============================================================
 
-    print(f"\nLoading {model_name}...")
+def load_model(model_path, model_name):
+
+    print("\nLoading:", model_name)
+
+    print("Path:", model_path)
+
+    if not os.path.isdir(model_path):
+
+        raise FileNotFoundError(model_path)
 
     model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH,
+
+        model_path,
+
         torch_dtype=torch.bfloat16,
+
+        device_map={"": "cuda"},
+
         local_files_only=True,
+
         trust_remote_code=True,
-        attn_implementation="eager",
+
+        attn_implementation="eager"
+
     )
 
-    model = model.cuda()
     model.eval()
+
+    print("Model loaded successfully.")
+
+    print(
+        "Number of layers:",
+        len(model.model.layers)
+    )
+
+    print(
+        "Hidden size:",
+        model.config.hidden_size
+    )
 
     return model
 
 
+# ============================================================
+# 8. Main
+# ============================================================
+
 def main():
 
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--rotation-path",
-        type=str,
-        required=True,
-        help="Path to optimized R.bin"
+    os.makedirs(
+        OUTPUT_DIR,
+        exist_ok=True
     )
 
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default="./outputs/activation_distribution"
-    )
+    if MODEL_PATH_A == MODEL_PATH_B:
 
-    args = parser.parse_args()
+        raise ValueError(
+            "MODEL_PATH_A and MODEL_PATH_B are identical. "
+            "Please set two different model paths."
+        )
 
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    if not os.path.isfile(args.rotation_path):
-        raise FileNotFoundError(args.rotation_path)
-
-    torch.manual_seed(0)
-
-    # --------------------------------------------------
-    # 1. Load tokenizer and identical input
-    # --------------------------------------------------
+    # --------------------------------------------------------
+    # Load tokenizer
+    # --------------------------------------------------------
 
     tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_PATH,
+
+        MODEL_PATH_A,
+
         local_files_only=True,
+
         trust_remote_code=True
+
     )
 
-    input_ids = load_wikitext_input(
-        tokenizer,
-        DATASET_DIR
+    # --------------------------------------------------------
+    # Load identical input
+    # --------------------------------------------------------
+
+    input_ids = load_wikitext_input(tokenizer)
+
+    # --------------------------------------------------------
+    # Load two models
+    # --------------------------------------------------------
+
+    model_a = load_model(
+        MODEL_PATH_A,
+        "Model A - Original FP"
     )
 
-    # --------------------------------------------------
-    # 2. Load original FP model
-    # --------------------------------------------------
-
-    model_fp = load_model("Original FP")
-
-    # --------------------------------------------------
-    # 3. Load rotated FP model
-    # --------------------------------------------------
-
-    model_rotated = load_model("Rotated FP")
-
-    print("\n========== Apply RMSNorm Fusion ==========")
-
-    fuse_layer_norms(model_rotated)
-
-    print("\n========== Load R1 + R2 Rotation ==========")
-
-    rotation_args = SimpleNamespace(
-        optimized_rotation_path=args.rotation_path,
-        nohad=True,
+    model_b = load_model(
+        MODEL_PATH_B,
+        "Model B - Modified FP"
     )
 
-    rotate_model(model_rotated, rotation_args)
+    # --------------------------------------------------------
+    # Register hooks
+    # --------------------------------------------------------
 
-    model_rotated.eval()
+    results = []
 
-    # --------------------------------------------------
-    # 4. Register Layer 3 hooks
-    # --------------------------------------------------
-
-    activation_results = []
-
-    hooks_fp = register_hooks(
-        model_fp,
-        "Original_FP",
-        activation_results
+    hooks_a = register_layer3_hooks(
+        model_a,
+        "Model_A",
+        results
     )
 
-    hooks_rotated = register_hooks(
-        model_rotated,
-        "Rotated_FP_R1R2",
-        activation_results
+    hooks_b = register_layer3_hooks(
+        model_b,
+        "Model_B",
+        results
     )
 
-    # --------------------------------------------------
-    # 5. Forward original FP model
-    # --------------------------------------------------
+    # --------------------------------------------------------
+    # Model A forward
+    # --------------------------------------------------------
 
-    print("\n========== Original FP Forward ==========")
+    print("\n========== Model A Forward ==========")
 
     with torch.inference_mode():
-        _ = model_fp(
+
+        _ = model_a(
+
             input_ids=input_ids,
+
             use_cache=False
+
         )
 
-    # --------------------------------------------------
-    # 6. Forward rotated FP model
-    # --------------------------------------------------
+    # --------------------------------------------------------
+    # Model B forward
+    # --------------------------------------------------------
 
-    print("\n========== Rotated FP Forward ==========")
+    print("\n========== Model B Forward ==========")
 
     with torch.inference_mode():
-        _ = model_rotated(
+
+        _ = model_b(
+
             input_ids=input_ids,
+
             use_cache=False
+
         )
 
-    # --------------------------------------------------
-    # 7. Remove hooks
-    # --------------------------------------------------
+    # --------------------------------------------------------
+    # Remove hooks
+    # --------------------------------------------------------
 
-    for h in hooks_fp + hooks_rotated:
+    for h in hooks_a + hooks_b:
+
         h.remove()
 
-    # --------------------------------------------------
-    # 8. Save CSV
-    # --------------------------------------------------
+    # --------------------------------------------------------
+    # Save CSV
+    # --------------------------------------------------------
 
     csv_path = os.path.join(
-        args.output_dir,
+
+        OUTPUT_DIR,
+
         "layer3_activation_comparison.csv"
+
     )
 
     fieldnames = [
+
         "Model",
         "Layer",
         "Norm",
@@ -324,30 +423,46 @@ def main():
         "MaxAbs_Hidden",
 
         "Token0_Hidden35"
+
     ]
 
-    with open(csv_path, "w", newline="") as f:
+    with open(
+
+        csv_path,
+
+        "w",
+
+        newline=""
+
+    ) as f:
 
         writer = csv.DictWriter(
+
             f,
+
             fieldnames=fieldnames
+
         )
 
         writer.writeheader()
-        writer.writerows(activation_results)
 
-    # --------------------------------------------------
-    # 9. Print comparison
-    # --------------------------------------------------
+        writer.writerows(results)
+
+    # --------------------------------------------------------
+    # Print results
+    # --------------------------------------------------------
 
     print("\n")
     print("=" * 75)
-    print("       LAYER 3 ACTIVATION DISTRIBUTION COMPARISON")
+
+    print("LAYER 3 ACTIVATION COMPARISON")
+
     print("=" * 75)
 
-    for item in activation_results:
+    for item in results:
 
         print("\nModel:", item["Model"])
+
         print("Norm:", item["Norm"])
 
         print(
@@ -373,18 +488,23 @@ def main():
             f"{item['Token0_Hidden35']:.4f}"
         )
 
-    print("\nCSV saved to:", csv_path)
+    print("\nResults saved to:")
+    print(csv_path)
 
-    # --------------------------------------------------
-    # 10. Release GPU memory
-    # --------------------------------------------------
+    # --------------------------------------------------------
+    # Release memory
+    # --------------------------------------------------------
 
-    del model_fp
-    del model_rotated
+    del model_a
+    del model_b
+
+    del input_ids
+
     torch.cuda.empty_cache()
 
     print("\nFinished.")
 
 
 if __name__ == "__main__":
+
     main()
